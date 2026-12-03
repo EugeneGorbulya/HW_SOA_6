@@ -1,0 +1,22 @@
+# Состояние алертов: http://localhost:9090/alerts
+groups:
+  - name: warehouse-consumer
+    rules:
+      # п.9: consumer не успевает за топиком (или остановлен) — необработанных событий больше порога
+      - alert: ConsumerLagHigh
+        expr: sum(consumer_lag) > 50
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer отстаёт от топика warehouse-events"
+          description: "Необработанных событий: {{ $value }} (порог 50)"
+
+      # Сервис не отвечает на /metrics: метрики lag в это время нет, поэтому отдельный алерт
+      - alert: ConsumerDown
+        expr: up{job="consumer"} == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Consumer Service недоступен"

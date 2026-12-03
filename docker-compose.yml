@@ -1,0 +1,211 @@
+# Вся система: docker compose up --build
+#
+#   WMS Service (producer) → Kafka (topic warehouse-events) → Consumer Service → Cassandra (3 ноды)
+#          ↓ схемы V1, V2                                        ↓ ошибки          ↓ /metrics
+#    Schema Registry                                  topic warehouse-events-dlq   Prometheus → Grafana
+
+x-healthcheck: &healthcheck
+  interval: 5s
+  timeout: 10s
+  retries: 30
+
+# Нода Cassandra. Все три одинаковые, отличаются только именем и тем, кого ждут при старте
+x-cassandra: &cassandra
+  image: cassandra:5.0
+  environment:
+    CASSANDRA_CLUSTER_NAME: warehouse
+    # seed — нода, через которую остальные находят кластер при старте
+    CASSANDRA_SEEDS: cassandra-1
+    # snitch с именованным датацентром: на dc1 ссылается NetworkTopologyStrategy в keyspace
+    CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+    CASSANDRA_DC: dc1
+    CASSANDRA_RACK: rack1
+    # без ограничения каждая нода заберёт четверть памяти Docker
+    MAX_HEAP_SIZE: 512M
+    HEAP_NEWSIZE: 128M
+  healthcheck:
+    # нода готова, когда вошла в кольцо и отвечает на CQL
+    test: ["CMD-SHELL", "cqlsh -e 'SELECT release_version FROM system.local' > /dev/null 2>&1"]
+    interval: 10s
+    timeout: 10s
+    retries: 60
+
+services:
+  # ---------- Kafka + Schema Registry ----------
+  # Один брокер в режиме KRaft: в этом задании отказоустойчивость показывается на Cassandra
+  kafka:
+    image: apache/kafka:4.1.1
+    environment:
+      CLUSTER_ID: 6M7h4oTiU-fNDuL--Y97tx
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      # Топики создаёт только kafka-init — опечатка в имени не заведёт новый топик молча
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      <<: *healthcheck
+
+  # Создаёт топики: warehouse-events (3 партиции) и warehouse-events-dlq
+  kafka-init:
+    image: apache/kafka:4.1.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic warehouse-events --partitions 3 --replication-factor 1 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic warehouse-events-dlq --partitions 1 --replication-factor 1
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:8.1.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 1
+      SCHEMA_REGISTRY_HEAP_OPTS: -Xms128m -Xmx256m
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8081/subjects"]
+      <<: *healthcheck
+
+  # ---------- Cassandra: кластер из 3 нод (п.8) ----------
+  # Ноды стартуют по очереди: в кольцо может входить только одна нода за раз.
+  # container_name задан, чтобы работали команды из задания: docker exec cassandra-1 ..., docker stop cassandra-2
+  cassandra-1:
+    <<: *cassandra
+    container_name: cassandra-1
+    ports:
+      - "9042:9042"
+
+  cassandra-2:
+    <<: *cassandra
+    container_name: cassandra-2
+    depends_on:
+      cassandra-1:
+        condition: service_healthy
+
+  cassandra-3:
+    <<: *cassandra
+    container_name: cassandra-3
+    depends_on:
+      cassandra-2:
+        condition: service_healthy
+
+  # Миграции: применяет cassandra/migrations/*.cql по порядку и завершается
+  cassandra-migrations:
+    build: ./cassandra
+    environment:
+      CASSANDRA_HOST: cassandra-1
+    depends_on:
+      cassandra-1:
+        condition: service_healthy
+      cassandra-2:
+        condition: service_healthy
+      cassandra-3:
+        condition: service_healthy
+
+  # ---------- WMS Service: HTTP API + генератор событий ----------
+  producer:
+    build:
+      context: ./producer
+      additional_contexts:
+        schemas: ./schemas
+    ports:
+      - "8000:8000"
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      KAFKA_TOPIC: warehouse-events
+      GENERATOR_ENABLED: ${GENERATOR_ENABLED:-true}
+      GENERATOR_EVENTS_PER_SECOND: ${GENERATOR_EVENTS_PER_SECOND:-2}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      <<: *healthcheck
+
+  # ---------- Consumer Service: Kafka → Cassandra, DLQ, /metrics, /health ----------
+  consumer:
+    build: ./consumer
+    ports:
+      - "8001:8001"
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      KAFKA_TOPIC: warehouse-events
+      KAFKA_DLQ_TOPIC: warehouse-events-dlq
+      KAFKA_GROUP_ID: warehouse-state-consumer
+      CASSANDRA_HOSTS: cassandra-1,cassandra-2,cassandra-3
+      CASSANDRA_KEYSPACE: warehouse
+      CASSANDRA_LOCAL_DC: dc1
+      # п.8: запись — на большинство нод; чтение — см. README
+      CASSANDRA_WRITE_CONSISTENCY: QUORUM
+      CASSANDRA_READ_CONSISTENCY: ${CASSANDRA_READ_CONSISTENCY:-QUORUM}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      schema-registry:
+        condition: service_healthy
+      cassandra-migrations:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=5)"]
+      <<: *healthcheck
+
+  # ---------- Мониторинг (п.9) ----------
+  prometheus:
+    build: ./prometheus
+    ports:
+      - "9090:9090"
+
+  grafana:
+    build: ./grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/warehouse-consumer.json
+    depends_on:
+      - prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      <<: *healthcheck
+
+  # ---------- E2E-сценарии из задания: docker compose run --rm tests ----------
+  tests:
+    profiles: ["test"]
+    build: ./tests
+    environment:
+      PRODUCER_URL: http://producer:8000
+      CONSUMER_URL: http://consumer:8001
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      CASSANDRA_HOSTS: cassandra-1,cassandra-2,cassandra-3
+    depends_on:
+      producer:
+        condition: service_healthy
+      consumer:
+        condition: service_healthy

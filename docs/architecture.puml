@@ -1,0 +1,33 @@
+@startuml architecture
+!include <C4/C4_Container>
+
+LAYOUT_TOP_DOWN()
+
+title Smart Warehouse: Event-Driven State Management (C4 Container)
+
+Person(operator, "Оператор склада", "Отправляет события, смотрит дашборд")
+
+System_Boundary(warehouse, "Smart Warehouse (docker-compose)") {
+    Container(producer, "WMS Service (producer)", "Python, FastAPI, confluent-kafka", "POST /events: публикует события склада. Генератор синтетических операций")
+    Container(registry, "Schema Registry", "Confluent 8.1", "Subject warehouse-events-value: схемы V1 и V2, совместимость BACKWARD")
+    ContainerQueue(events, "Kafka: warehouse-events", "3 партиции, ключ = product_id", "События склада в Avro")
+    Container(consumer, "Consumer Service", "Python, FastAPI, confluent-kafka, cassandra-driver", "Группа warehouse-state-consumer. Проверка дублей и порядка, расчёт остатков, запись одним BATCH. /metrics, /health")
+    ContainerQueue(dlq, "Kafka: warehouse-events-dlq", "1 партиция, JSON", "События, которые не удалось обработать, с причиной ошибки")
+    ContainerDb(cassandra, "Cassandra", "5.0, 3 ноды, RF = 3", "Keyspace warehouse: inventory_by_product_zone, inventory_by_product, inventory_by_zone, orders_by_id, events_by_product, processed_events")
+    Container(prometheus, "Prometheus", "3.5", "Собирает /metrics consumer. Алерты ConsumerLagHigh, ConsumerDown")
+    Container(grafana, "Grafana", "12.3", "Дашборд: lag по партициям, throughput, ошибки записи")
+}
+
+Rel(operator, producer, "POST /events", "HTTP/JSON")
+Rel(producer, registry, "Регистрирует схемы V1 и V2", "HTTP")
+Rel(producer, events, "Avro, acks = all", "Kafka")
+Rel(events, consumer, "Читает, commit после записи", "Kafka")
+Rel(consumer, registry, "Схема по id из сообщения", "HTTP")
+Rel(consumer, cassandra, "Чтение и запись, QUORUM", "CQL")
+Rel(consumer, dlq, "Ошибочные события", "Kafka")
+Rel(prometheus, consumer, "GET /metrics раз в 5 с", "HTTP")
+Rel(grafana, prometheus, "PromQL", "HTTP")
+Rel(operator, grafana, "Дашборд", "HTTP")
+
+SHOW_LEGEND()
+@enduml
